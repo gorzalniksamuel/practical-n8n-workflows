@@ -1,0 +1,399 @@
+{
+  "name": "Vendor Risk and Document Collection",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Vendor Intake",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Vendor Name",
+              "fieldType": "text",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Business Owner",
+              "fieldType": "email",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Service Description",
+              "fieldType": "textarea",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Handles Confidential Data",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Yes"
+                  },
+                  {
+                    "option": "No"
+                  }
+                ]
+              },
+              "requiredField": true
+            }
+          ]
+        }
+      },
+      "id": "form",
+      "name": "Form Trigger: new vendor intake",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_VENDOR_REVIEW_FROM_EMAIL",
+        "toEmail": "={{$json['Business Owner']}}",
+        "subject": "={{'Vendor document request: ' + $json['Vendor Name']}}",
+        "text": "Please upload required vendor review documents: contract, security questionnaire, insurance certificate, data processing terms, continuity policy, and certification evidence."
+      },
+      "id": "send_request",
+      "name": "Send document request email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "options": {}
+      },
+      "id": "wait",
+      "name": "Wait for uploaded documents",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        520,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "fileFolder",
+        "returnAll": true,
+        "filter": {
+          "folderId": "REPLACE_WITH_VENDOR_FOLDER_ID"
+        }
+      },
+      "id": "list_files",
+      "name": "List vendor folder files",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        780,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const required = ['contract', 'security', 'insurance', 'data processing', 'continuity', 'certification'];\nconst names = items.map(i => (i.json.name || '').toLowerCase());\nconst missing = required.filter(r => !names.some(n => n.includes(r)));\nreturn [{ json: { vendor: $('Form Trigger: new vendor intake').item.json['Vendor Name'], files_received: names, missing_documents: missing, complete: missing.length === 0 } }];"
+      },
+      "id": "check",
+      "name": "Check completeness",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const intake = $('Form Trigger: new vendor intake').item.json;\nconst missing = $json.missing_documents || [];\nlet score = missing.length * 8;\nif (intake['Handles Confidential Data'] === 'Yes') score += 35;\nif (/hosting|cloud|payment|payroll|customer|security/i.test(intake['Service Description'] || '')) score += 20;\nscore = Math.min(score, 100);\nreturn [{ json: { ...$json, business_owner: intake['Business Owner'], service_description: intake['Service Description'], handles_confidential_data: intake['Handles Confidential Data'], risk_score: score, preliminary_risk: score >= 70 ? 'High' : score >= 35 ? 'Medium' : 'Low', assessed_at: new Date().toISOString() } }];"
+      },
+      "id": "extract",
+      "name": "Score intake risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Write a concise vendor review brief using only the intake facts. Cover data exposure, service criticality, preliminary risk, approval conditions, and reviewer questions. Do not lower the deterministic preliminary risk without explaining why.\\n\\n{{JSON.stringify($json)}}"
+            }
+          ]
+        }
+      },
+      "id": "ai_risk",
+      "name": "AI: vendor risk summary",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [
+        1560,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "project": "VENDOR",
+        "issueType": "Task",
+        "summary": "={{'Vendor review: ' + $('Score intake risk').item.json.vendor}}",
+        "additionalFields": {
+          "description": "={{'Preliminary risk: ' + $('Score intake risk').item.json.preliminary_risk + ' (' + $('Score intake risk').item.json.risk_score + '/100)\\n\\n' + ($json.message?.content || $json.text || $json.output)}}"
+        }
+      },
+      "id": "jira",
+      "name": "Create vendor review task",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        1820,
+        -80
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "post",
+        "channel": "#vendor-review",
+        "text": "={{'Vendor review ready: *' + $('Score intake risk').item.json.vendor + '*\\nPreliminary risk: ' + $('Score intake risk').item.json.preliminary_risk + ' (' + $('Score intake risk').item.json.risk_score + '/100)'}}"
+      },
+      "id": "notify",
+      "name": "Notify review channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        1820,
+        120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.complete}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if_complete",
+      "name": "IF document pack is complete",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_VENDOR_REVIEW_FROM_EMAIL",
+        "toEmail": "={{$json.business_owner}}",
+        "subject": "={{'Missing documents for ' + $json.vendor}}",
+        "text": "={{'The initial review is paused because the following documents are missing:\\n- ' + $json.missing_documents.join('\\n- ') + '\\n\\nPlease upload them and resume the intake workflow.'}}"
+      },
+      "id": "missing_reminder",
+      "name": "Send missing-document reminder",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        140
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "REPLACE_WITH_VENDOR_LOG_SHEET_ID",
+        "sheetName": "Vendor Intake",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{$json.assessed_at}}",
+            "Vendor": "={{$json.vendor}}",
+            "Owner": "={{$json.business_owner}}",
+            "Complete": "={{$json.complete}}",
+            "Missing Documents": "={{$json.missing_documents.join(\", \")}}",
+            "Preliminary Risk": "={{$json.preliminary_risk}}",
+            "Risk Score": "={{$json.risk_score}}"
+          }
+        }
+      },
+      "id": "vendor_log",
+      "name": "Append vendor intake log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        1540,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Vendor intake and risk triage\n\nCollects an intake, pauses for uploads, checks the required document pack, calculates a transparent preliminary score, routes missing-document reminders, and creates a review task only when complete.\n\n**Configure:** SMTP, Google Drive, Google Sheets, OpenAI, Jira, and Slack.",
+        "height": 300,
+        "width": 560,
+        "color": 6
+      },
+      "id": "note_vendor",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -430
+      ]
+    }
+  ],
+  "connections": {
+    "Form Trigger: new vendor intake": {
+      "main": [
+        [
+          {
+            "node": "Send document request email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send document request email": {
+      "main": [
+        [
+          {
+            "node": "Wait for uploaded documents",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for uploaded documents": {
+      "main": [
+        [
+          {
+            "node": "List vendor folder files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List vendor folder files": {
+      "main": [
+        [
+          {
+            "node": "Check completeness",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check completeness": {
+      "main": [
+        [
+          {
+            "node": "Score intake risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score intake risk": {
+      "main": [
+        [
+          {
+            "node": "IF document pack is complete",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Append vendor intake log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF document pack is complete": {
+      "main": [
+        [
+          {
+            "node": "AI: vendor risk summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send missing-document reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: vendor risk summary": {
+      "main": [
+        [
+          {
+            "node": "Create vendor review task",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify review channel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Collects vendor documents, calculates a transparent risk score, routes incomplete packs, and creates an auditable review process."
+  }
+}

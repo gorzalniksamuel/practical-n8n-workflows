@@ -1,0 +1,326 @@
+{
+  "name": "Daily Data Quality and KPI Dashboard",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 6
+            }
+          ]
+        }
+      },
+      "id": "schedule",
+      "name": "Schedule: daily KPI run",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  CURRENT_DATE AS report_date,\n  COUNT(*) AS total_records,\n  SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_records,\n  AVG(EXTRACT(EPOCH FROM (completed_at - created_at))/60) AS avg_processing_minutes\nFROM operations\nWHERE created_at >= NOW() - INTERVAL '1 day';"
+      },
+      "id": "sql",
+      "name": "Query operational data",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  AVG(daily_total) AS avg_total,\n  AVG(daily_failed) AS avg_failed\nFROM (\n  SELECT DATE(created_at) d, COUNT(*) daily_total,\n  SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) daily_failed\n  FROM operations\n  WHERE created_at >= NOW() - INTERVAL '30 days'\n  GROUP BY DATE(created_at)\n) x;"
+      },
+      "id": "history",
+      "name": "Query 30-day baseline",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        260,
+        180
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "mergeByPosition"
+      },
+      "id": "merge",
+      "name": "Merge current and baseline",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 1,
+      "position": [
+        540,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map((item) => {\n  const j = item.json;\n  const total = Number(j.total_records || 0);\n  const failed = Number(j.failed_records || 0);\n  const avgFailed = Number(j.avg_failed || 0);\n  const avgTotal = Number(j.avg_total || 0);\n  const failureRate = total ? failed / total : 0;\n  const volumeDeltaPct = avgTotal ? ((total - avgTotal) / avgTotal) * 100 : 0;\n  const anomalyReasons = [];\n  if (avgFailed && failed > avgFailed * 1.5) anomalyReasons.push(`Failures ${failed} exceed 150% of baseline ${avgFailed.toFixed(1)}`);\n  if (avgTotal && Math.abs(volumeDeltaPct) > 40) anomalyReasons.push(`Volume differs from baseline by ${volumeDeltaPct.toFixed(1)}%`);\n  if (failureRate > 0.05) anomalyReasons.push(`Failure rate ${(failureRate * 100).toFixed(2)}% exceeds 5% threshold`);\n  return {\n    json: {\n      ...j,\n      failure_rate_pct: +(failureRate * 100).toFixed(2),\n      volume_delta_pct: +volumeDeltaPct.toFixed(2),\n      data_quality_score: +Math.max(0, 100 - failureRate * 100).toFixed(2),\n      anomaly_detected: anomalyReasons.length > 0,\n      anomaly_reason: anomalyReasons.join('; ') || 'No threshold breached',\n      calculated_at: new Date().toISOString(),\n    },\n  };\n});"
+      },
+      "id": "calc",
+      "name": "Calculate KPIs and anomalies",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Write a concise daily operations summary. State the numbers, explain any threshold breaches, and propose one concrete next action. Do not invent causes.\\n\\nKPIs:\\n{{JSON.stringify($json)}}"
+            }
+          ]
+        }
+      },
+      "id": "ai_summary",
+      "name": "AI: generate management summary",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [
+        1060,
+        80
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "REPLACE_WITH_SHEET_ID",
+        "sheetName": "Daily KPI",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Date": "={{$json.report_date}}",
+            "Total Records": "={{$json.total_records}}",
+            "Failed Records": "={{$json.failed_records}}",
+            "Failure Rate %": "={{$json.failure_rate_pct}}",
+            "Data Quality Score": "={{$json.data_quality_score}}",
+            "Anomaly": "={{$json.anomaly_detected}}"
+          }
+        }
+      },
+      "id": "append_sheet",
+      "name": "Append KPI row to Google Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        1320,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "post",
+        "channel": "#daily-operations",
+        "text": "={{($json.message?.content || $json.text || 'Daily KPI summary unavailable.') + '\\n\\nDashboard row updated at ' + $('Calculate KPIs and anomalies').item.json.calculated_at}}"
+      },
+      "id": "notify",
+      "name": "Post dashboard summary",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        180
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.anomaly_detected}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if_anomaly",
+      "name": "IF anomaly detected",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1580,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "project": "DATA",
+        "issueType": "Bug",
+        "summary": "={{'Data quality threshold breached - ' + $('Calculate KPIs and anomalies').item.json.report_date}}",
+        "additionalFields": {
+          "description": "={{$('Calculate KPIs and anomalies').item.json.anomaly_reason}}"
+        }
+      },
+      "id": "jira",
+      "name": "Create data issue ticket",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        1840,
+        80
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "content": "## Daily data quality dashboard\n\nQueries current performance and a 30-day baseline in parallel. Threshold detection is deterministic; AI is used only to write the management summary.\n\n**Configure:** Postgres, OpenAI, Google Sheets, Slack, and Jira.",
+        "height": 260,
+        "width": 500,
+        "color": 3
+      },
+      "id": "note_kpi",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -400
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule: daily KPI run": {
+      "main": [
+        [
+          {
+            "node": "Query operational data",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Query 30-day baseline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query operational data": {
+      "main": [
+        [
+          {
+            "node": "Merge current and baseline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query 30-day baseline": {
+      "main": [
+        [
+          {
+            "node": "Merge current and baseline",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge current and baseline": {
+      "main": [
+        [
+          {
+            "node": "Calculate KPIs and anomalies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate KPIs and anomalies": {
+      "main": [
+        [
+          {
+            "node": "AI: generate management summary",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Append KPI row to Google Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "IF anomaly detected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: generate management summary": {
+      "main": [
+        [
+          {
+            "node": "Post dashboard summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF anomaly detected": {
+      "main": [
+        [
+          {
+            "node": "Create data issue ticket",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Calculates daily KPIs against a rolling baseline, detects multiple anomaly classes, records the result, and opens actionable issues."
+  }
+}

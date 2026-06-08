@@ -1,0 +1,423 @@
+{
+  "name": "Intelligent Email-to-Ticket Service Desk",
+  "nodes": [
+    {
+      "parameters": {
+        "options": {
+          "allowUnauthorizedCerts": false,
+          "downloadAttachments": true
+        }
+      },
+      "id": "imap",
+      "name": "IMAP Trigger: shared mailbox",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "from",
+              "value": "={{$json.from?.text || $json.from || ''}}"
+            },
+            {
+              "name": "subject",
+              "value": "={{$json.subject || '(no subject)'}}"
+            },
+            {
+              "name": "body",
+              "value": "={{$json.textPlain || $json.textHtml || $json.body || ''}}"
+            },
+            {
+              "name": "messageId",
+              "value": "={{$json.messageId || $json.id}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "extract_email",
+      "name": "Normalize email fields",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        260,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Classify this service email and return strict JSON:\n{\n  \"category\": \"\",\n  \"priority\": \"Low|Medium|High|Urgent\",\n  \"sentiment\": \"Neutral|Concerned|Frustrated|Escalated\",\n  \"summary\": \"\",\n  \"requested_action\": \"\",\n  \"assigned_team\": \"\",\n  \"jira_summary\": \"\",\n  \"suggested_acknowledgement\": \"\",\n  \"duplicate_search_terms\": []\n}\n\nFrom: {{$json.from}}\nSubject: {{$json.subject}}\nBody:\n{{$json.body}}"
+            }
+          ]
+        }
+      },
+      "id": "ai_classify",
+      "name": "AI: classify email and propose ticket",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [
+        520,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map((item) => {\n  const email = $('Normalize email fields').item.json;\n  const raw = item.json.message?.content || item.json.text || item.json.output || '{}';\n  let classification;\n  try {\n    classification = JSON.parse(raw.replace(/```json|```/g, '').trim());\n  } catch {\n    classification = { category: 'Unclassified', priority: 'Medium', summary: raw, suggested_acknowledgement: 'Thank you. Your request has been received.' };\n  }\n  return { json: { ...email, classification, processed_at: new Date().toISOString() } };\n});"
+      },
+      "id": "parse",
+      "name": "Parse classification JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 5,
+        "options": {
+          "jql": "=project = SERVICE AND statusCategory != Done AND text ~ \"{{$json.subject.replace(/\"/g, \"\\\\\\\"\")}}\" ORDER BY created DESC"
+        }
+      },
+      "id": "search_dup",
+      "name": "Search Jira for duplicate",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        1020,
+        -80
+      ],
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{!!$json.key}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if_dup",
+      "name": "IF duplicate exists",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1260,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "addComment",
+        "issueKey": "={{$('Search Jira for duplicate').item.json.key}}",
+        "comment": "={{'New related email received.\\nFrom: ' + $('Parse classification JSON').item.json.from + '\\nSummary: ' + $('Parse classification JSON').item.json.classification.summary + '\\nMessage ID: ' + $('Parse classification JSON').item.json.messageId}}"
+      },
+      "id": "update_ticket",
+      "name": "Update existing Jira ticket",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        1520,
+        -180
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "project": "SERVICE",
+        "issueType": "Task",
+        "summary": "={{$('Parse classification JSON').item.json.classification.jira_summary || $('Parse classification JSON').item.json.subject}}",
+        "additionalFields": {
+          "description": "={{'From: ' + $('Parse classification JSON').item.json.from + '\\nCategory: ' + $('Parse classification JSON').item.json.classification.category + '\\nPriority: ' + $('Parse classification JSON').item.json.classification.priority + '\\nSummary: ' + $('Parse classification JSON').item.json.classification.summary + '\\nRequested action: ' + $('Parse classification JSON').item.json.classification.requested_action}}"
+        }
+      },
+      "id": "create_ticket",
+      "name": "Create Jira ticket",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        1520,
+        40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_SUPPORT_FROM_EMAIL",
+        "toEmail": "={{$('Parse classification JSON').item.json.from}}",
+        "subject": "={{'Re: ' + $('Parse classification JSON').item.json.subject}}",
+        "text": "={{$('Parse classification JSON').item.json.classification.suggested_acknowledgement || 'Thank you. Your request has been received and assigned to the appropriate team.'}}"
+      },
+      "id": "send_ack",
+      "name": "Send acknowledgement email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "post",
+        "channel": "#service-desk",
+        "text": "={{'*' + $('Parse classification JSON').item.json.classification.priority + ' service request*\\n' + $('Parse classification JSON').item.json.subject + '\\nFrom: ' + $('Parse classification JSON').item.json.from}}"
+      },
+      "id": "notify_high",
+      "name": "Notify if high priority",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        -180
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$('Parse classification JSON').item.json.classification.priority}}",
+              "operation": "regex",
+              "value2": "High|Urgent"
+            }
+          ]
+        }
+      },
+      "id": "if_high_priority",
+      "name": "IF priority is High or Urgent",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1760,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "REPLACE_WITH_SERVICE_LOG_SHEET_ID",
+        "sheetName": "Requests",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{$('Parse classification JSON').item.json.processed_at}}",
+            "Message ID": "={{$('Parse classification JSON').item.json.messageId}}",
+            "From": "={{$('Parse classification JSON').item.json.from}}",
+            "Subject": "={{$('Parse classification JSON').item.json.subject}}",
+            "Category": "={{$('Parse classification JSON').item.json.classification.category}}",
+            "Priority": "={{$('Parse classification JSON').item.json.classification.priority}}"
+          }
+        }
+      },
+      "id": "request_audit",
+      "name": "Append request audit row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        2020,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Email-to-ticket service desk\n\nClassifies incoming mail, searches open Jira issues, updates duplicates, creates new tickets, acknowledges every request, and escalates only high-priority items.\n\n**Configure:** IMAP/SMTP, OpenAI, Jira, Slack, and the request audit sheet.",
+        "height": 280,
+        "width": 520,
+        "color": 4
+      },
+      "id": "note_service",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -420
+      ]
+    }
+  ],
+  "connections": {
+    "IMAP Trigger: shared mailbox": {
+      "main": [
+        [
+          {
+            "node": "Normalize email fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize email fields": {
+      "main": [
+        [
+          {
+            "node": "AI: classify email and propose ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: classify email and propose ticket": {
+      "main": [
+        [
+          {
+            "node": "Parse classification JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse classification JSON": {
+      "main": [
+        [
+          {
+            "node": "Search Jira for duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Jira for duplicate": {
+      "main": [
+        [
+          {
+            "node": "IF duplicate exists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF duplicate exists": {
+      "main": [
+        [
+          {
+            "node": "Update existing Jira ticket",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Jira ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update existing Jira ticket": {
+      "main": [
+        [
+          {
+            "node": "Send acknowledgement email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "IF priority is High or Urgent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Jira ticket": {
+      "main": [
+        [
+          {
+            "node": "Send acknowledgement email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "IF priority is High or Urgent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send acknowledgement email": {
+      "main": [
+        [
+          {
+            "node": "Append request audit row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF priority is High or Urgent": {
+      "main": [
+        [
+          {
+            "node": "Notify if high priority",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Classifies support mail, handles duplicate tickets correctly, acknowledges requests, audits outcomes, and gates escalations by priority."
+  }
+}

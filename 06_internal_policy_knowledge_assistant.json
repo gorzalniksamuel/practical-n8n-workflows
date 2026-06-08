@@ -1,0 +1,341 @@
+{
+  "name": "Internal Policy Knowledge Assistant",
+  "nodes": [
+    {
+      "parameters": {
+        "event": "fileCreated",
+        "options": {
+          "folderId": "REPLACE_WITH_POLICY_FOLDER_ID"
+        }
+      },
+      "id": "drive_trigger",
+      "name": "Drive Trigger: policy folder changed",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": "={{$json.id}}"
+      },
+      "id": "download",
+      "name": "Download policy document",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        260,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {}
+      },
+      "id": "extract",
+      "name": "Extract policy text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        520,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const text = $json.text || $json.data || '';\nconst source = $('Drive Trigger: policy folder changed').item.json;\nconst size = 2200;\nconst overlap = 250;\nconst chunks = [];\nfor (let start = 0, index = 0; start < text.length; start += size - overlap, index++) {\n  chunks.push({ json: { doc_id: source.id, source: source.name, source_url: source.webViewLink || '', chunk_index: index, chunk_text: text.slice(start, start + size), indexed_at: new Date().toISOString() } });\n}\nreturn chunks;"
+      },
+      "id": "chunk",
+      "name": "Chunk document",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO policy_chunks (doc_id, source, source_url, chunk_index, chunk_text, indexed_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (doc_id, chunk_index) DO UPDATE SET source = EXCLUDED.source, source_url = EXCLUDED.source_url, chunk_text = EXCLUDED.chunk_text, indexed_at = EXCLUDED.indexed_at;",
+        "options": {
+          "queryReplacement": "={{[$json.doc_id, $json.source, $json.source_url, $json.chunk_index, $json.chunk_text, $json.indexed_at]}}"
+        }
+      },
+      "id": "embed_store",
+      "name": "Upsert chunks in Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        -120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "path": "policy-assistant-question",
+        "httpMethod": "POST",
+        "responseMode": "lastNode"
+      },
+      "id": "webhook",
+      "name": "Webhook: employee policy question",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT source, source_url, chunk_index, chunk_text, ts_rank(search_vector, websearch_to_tsquery('english', $1)) AS rank FROM policy_chunks WHERE search_vector @@ websearch_to_tsquery('english', $1) ORDER BY rank DESC LIMIT 5;",
+        "options": {
+          "queryReplacement": "={{[$json.question]}}"
+        }
+      },
+      "id": "retrieve",
+      "name": "Search policy chunks in Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        260,
+        180
+      ],
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Answer the employee question using only the numbered policy excerpts. Cite sources as [1], [2], etc. If the excerpts do not support an answer, say that the question needs escalation. Keep the answer concise and do not infer policy.\\n\\nQuestion:\\n{{$json.question}}\\n\\nPolicy excerpts:\\n{{$json.context}}"
+            }
+          ]
+        }
+      },
+      "id": "answer",
+      "name": "AI: answer with citations only",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [
+        520,
+        180
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO policy_question_log (asked_at, question, answer, matched_sources) VALUES ($1, $2, $3, $4);",
+        "options": {
+          "queryReplacement": "={{[$('Validate employee question').item.json.asked_at, $('Validate employee question').item.json.question, $json.message?.content || $json.text || $json.output, JSON.stringify($('Build grounded policy context').item.json.matches)]}}"
+        }
+      },
+      "id": "log",
+      "name": "Log policy question in Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        780,
+        120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "responseBody": "={{JSON.stringify({answer: $json.message?.content || $json.text || $json.output, sources: $('Build grounded policy context').item.json.matches})}}",
+        "options": {}
+      },
+      "id": "respond",
+      "name": "Respond to user",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1040,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const question = ($json.body?.question || $json.question || '').trim();\nif (question.length < 8) throw new Error('Question must contain at least 8 characters');\nif (question.length > 1000) throw new Error('Question exceeds the 1000 character limit');\nreturn [{ json: { question, asked_at: new Date().toISOString() } }];"
+      },
+      "id": "normalize_question",
+      "name": "Validate employee question",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const request = $('Validate employee question').item.json;\nconst matches = items.filter((item) => item.json.chunk_text);\nconst context = matches.map((item, index) => `[${index + 1}] ${item.json.source} (chunk ${item.json.chunk_index})\\n${item.json.chunk_text}`).join('\\n\\n');\nreturn [{ json: { ...request, matches: matches.map((item) => ({ source: item.json.source, source_url: item.json.source_url, chunk_index: item.json.chunk_index, rank: item.json.rank })), context: context || 'NO_MATCHES' } }];"
+      },
+      "id": "ground_context",
+      "name": "Build grounded policy context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Internal policy knowledge assistant\n\nIndexes policy PDFs into Postgres and answers webhook questions using ranked full-text matches. The model receives only retrieved excerpts and the response includes source metadata.\n\n**Configure:** Google Drive, Postgres, and OpenAI. Run the SQL in `docs/postgres-setup.sql` first.",
+        "height": 310,
+        "width": 570,
+        "color": 5
+      },
+      "id": "note_policy",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -500
+      ]
+    }
+  ],
+  "connections": {
+    "Drive Trigger: policy folder changed": {
+      "main": [
+        [
+          {
+            "node": "Download policy document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download policy document": {
+      "main": [
+        [
+          {
+            "node": "Extract policy text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract policy text": {
+      "main": [
+        [
+          {
+            "node": "Chunk document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chunk document": {
+      "main": [
+        [
+          {
+            "node": "Upsert chunks in Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: employee policy question": {
+      "main": [
+        [
+          {
+            "node": "Validate employee question",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate employee question": {
+      "main": [
+        [
+          {
+            "node": "Search policy chunks in Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search policy chunks in Postgres": {
+      "main": [
+        [
+          {
+            "node": "Build grounded policy context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build grounded policy context": {
+      "main": [
+        [
+          {
+            "node": "AI: answer with citations only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: answer with citations only": {
+      "main": [
+        [
+          {
+            "node": "Log policy question in Postgres",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Respond to user",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Indexes policy documents in Postgres and answers employee questions from ranked, source-grounded excerpts with a query audit log."
+  }
+}

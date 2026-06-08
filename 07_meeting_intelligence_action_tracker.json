@@ -1,0 +1,395 @@
+{
+  "name": "Meeting Intelligence and Action Tracker",
+  "nodes": [
+    {
+      "parameters": {
+        "event": "fileCreated",
+        "options": {
+          "folderId": "REPLACE_WITH_MEETING_TRANSCRIPTS_FOLDER_ID"
+        }
+      },
+      "id": "drive",
+      "name": "Drive Trigger: new meeting transcript",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": "={{$json.id}}"
+      },
+      "id": "download",
+      "name": "Download transcript",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        260,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "text",
+        "options": {}
+      },
+      "id": "extract",
+      "name": "Extract transcript text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        520,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Analyze this meeting transcript. Return strict JSON:\n{\n  \"meeting_title\": \"\",\n  \"executive_summary\": \"\",\n  \"decisions\": [],\n  \"risks\": [],\n  \"blockers\": [],\n  \"action_items\": [\n    {\"task\": \"\", \"owner\": \"\", \"due_date\": \"\", \"priority\": \"Low|Medium|High\"}\n  ]\n}\n\nTranscript:\n{{$json.text || $json.data}}"
+            }
+          ]
+        }
+      },
+      "id": "ai",
+      "name": "AI: extract summary decisions actions",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [
+        780,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.message?.content || $json.text || $json.output || '{}';\nlet parsed;\ntry { parsed = JSON.parse(raw.replace(/```json|```/g, '').trim()); }\ncatch { parsed = { meeting_title: 'Meeting summary', executive_summary: raw, decisions: [], risks: [], blockers: [], action_items: [] }; }\nparsed.decisions = Array.isArray(parsed.decisions) ? parsed.decisions : [];\nparsed.risks = Array.isArray(parsed.risks) ? parsed.risks : [];\nparsed.blockers = Array.isArray(parsed.blockers) ? parsed.blockers : [];\nparsed.action_items = Array.isArray(parsed.action_items) ? parsed.action_items : [];\nparsed.processed_at = new Date().toISOString();\nreturn [{ json: parsed }];"
+      },
+      "id": "parse",
+      "name": "Parse meeting JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const meeting = $json;\nreturn (meeting.action_items || [])\n  .filter((action) => action.task)\n  .map((action, index) => ({\n    json: {\n      meeting_title: meeting.meeting_title,\n      action_id: `${meeting.processed_at}-${index + 1}`,\n      task: action.task.trim(),\n      owner: (action.owner || 'Unassigned').trim(),\n      due_date: action.due_date || 'TBD',\n      priority: /^(Low|Medium|High)$/.test(action.priority || '') ? action.priority : 'Medium',\n      created_at: meeting.processed_at,\n    },\n  }));"
+      },
+      "id": "split",
+      "name": "Prepare action items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "project": "PROJECT",
+        "issueType": "Task",
+        "summary": "={{$json.task}}",
+        "additionalFields": {
+          "description": "={{'Meeting: ' + $json.meeting_title + '\\nOwner: ' + $json.owner + '\\nDue date: ' + $json.due_date + '\\nPriority: ' + $json.priority + '\\nAction ID: ' + $json.action_id}}"
+        }
+      },
+      "id": "jira",
+      "name": "Create Jira tasks for actions",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        1560,
+        -80
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_MEETING_FROM_EMAIL",
+        "toEmail": "REPLACE_WITH_MEETING_RECIPIENTS",
+        "subject": "={{'Meeting summary: ' + $json.meeting_title}}",
+        "text": "={{'Summary:\\n' + $json.executive_summary + '\\n\\nDecisions:\\n- ' + $json.decisions.join('\\n- ') + '\\n\\nRisks:\\n- ' + $json.risks.join('\\n- ') + '\\n\\nAction items:\\n' + $json.action_items.map(a => '- ' + a.task + ' | ' + (a.owner || 'Unassigned') + ' | ' + (a.due_date || 'TBD')).join('\\n')}}"
+      },
+      "id": "email",
+      "name": "Send meeting summary email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        140
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "amount": 3,
+        "unit": "days"
+      },
+      "id": "wait",
+      "name": "Wait 3 days for follow-up",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        1820,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "post",
+        "channel": "#project-actions",
+        "text": "={{'Follow-up: action *' + ($json.key || $json.id || '') + '* is still open. Please add a status update in Jira.'}}"
+      },
+      "id": "followup",
+      "name": "Send action follow-up",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        2080,
+        -80
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "REPLACE_WITH_ACTION_REGISTER_SHEET_ID",
+        "sheetName": "Actions",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Action ID": "={{$('Prepare action items').item.json.action_id}}",
+            "Meeting": "={{$('Prepare action items').item.json.meeting_title}}",
+            "Task": "={{$('Prepare action items').item.json.task}}",
+            "Owner": "={{$('Prepare action items').item.json.owner}}",
+            "Due Date": "={{$('Prepare action items').item.json.due_date}}",
+            "Priority": "={{$('Prepare action items').item.json.priority}}",
+            "Jira Key": "={{$json.key}}"
+          }
+        }
+      },
+      "id": "action_register",
+      "name": "Append action register",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        1810,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "get",
+        "issueKey": "={{$json.key}}"
+      },
+      "id": "get_action_status",
+      "name": "Get current Jira action status",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        2050,
+        -60
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.fields?.status?.statusCategory?.key || $json.fields?.status?.name || \"\"}}",
+              "operation": "notRegex",
+              "value2": "done|closed|resolved"
+            }
+          ]
+        }
+      },
+      "id": "if_action_open",
+      "name": "IF action is still open",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        2290,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Meeting intelligence and action tracking\n\nExtracts a structured summary, emails the minutes, creates one Jira task per valid action, records each task in an action register, and checks Jira before sending a three-day reminder.\n\n**Configure:** Google Drive, OpenAI, Jira, Google Sheets, SMTP, and Slack.",
+        "height": 300,
+        "width": 550,
+        "color": 4
+      },
+      "id": "note_meeting",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -430
+      ]
+    }
+  ],
+  "connections": {
+    "Drive Trigger: new meeting transcript": {
+      "main": [
+        [
+          {
+            "node": "Download transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download transcript": {
+      "main": [
+        [
+          {
+            "node": "Extract transcript text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract transcript text": {
+      "main": [
+        [
+          {
+            "node": "AI: extract summary decisions actions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: extract summary decisions actions": {
+      "main": [
+        [
+          {
+            "node": "Parse meeting JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse meeting JSON": {
+      "main": [
+        [
+          {
+            "node": "Prepare action items",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send meeting summary email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare action items": {
+      "main": [
+        [
+          {
+            "node": "Create Jira tasks for actions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Jira tasks for actions": {
+      "main": [
+        [
+          {
+            "node": "Append action register",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Wait 3 days for follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 3 days for follow-up": {
+      "main": [
+        [
+          {
+            "node": "Get current Jira action status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get current Jira action status": {
+      "main": [
+        [
+          {
+            "node": "IF action is still open",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF action is still open": {
+      "main": [
+        [
+          {
+            "node": "Send action follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Turns meeting transcripts into structured minutes and Jira actions, maintains an action register, and checks status before reminding owners."
+  }
+}

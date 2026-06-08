@@ -1,0 +1,334 @@
+{
+  "name": "Annual Report Sales Opportunity Analyzer",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Annual Report Opportunity Analyzer",
+        "formDescription": "Provide an official annual-report PDF and the commercial context for the analysis.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Company Name",
+              "fieldType": "text",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Annual Report PDF URL",
+              "fieldType": "text",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Sales Context",
+              "fieldType": "textarea",
+              "requiredField": true
+            }
+          ]
+        }
+      },
+      "id": "form",
+      "name": "Form Trigger: company name",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "company",
+              "value": "={{$json['Company Name'].trim()}}"
+            },
+            {
+              "name": "reportUrl",
+              "value": "={{$json['Annual Report PDF URL'].trim()}}"
+            },
+            {
+              "name": "salesContext",
+              "value": "={{$json['Sales Context'].trim()}}"
+            },
+            {
+              "name": "requestedAt",
+              "value": "={{new Date().toISOString()}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set_query",
+      "name": "Normalize analysis request",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { company, reportUrl, salesContext, requestedAt } = $json;\nlet parsed;\ntry { parsed = new URL(reportUrl); } catch { throw new Error('Annual Report PDF URL must be a valid HTTPS URL'); }\nif (parsed.protocol !== 'https:') throw new Error('Annual Report PDF URL must use HTTPS');\nif (!/\\.pdf($|\\?)/i.test(parsed.pathname + parsed.search)) throw new Error('Annual Report PDF URL must point to a PDF');\nreturn [{ json: { company, reportUrl, salesContext, requestedAt, sourceHost: parsed.hostname } }];"
+      },
+      "id": "pick_pdf",
+      "name": "Validate official PDF URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{$json.reportUrl}}",
+        "responseFormat": "file",
+        "options": {}
+      },
+      "id": "download_pdf",
+      "name": "Download annual report PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        1020,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {}
+      },
+      "id": "extract_pdf",
+      "name": "Extract PDF text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        1280,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Analyze this annual report for credible sales opportunities relevant to the supplied sales context. Separate facts from hypotheses and cite report evidence where possible. Return sections for company snapshot, priorities, operational pressure points, buying centers, opportunity hypotheses, discovery questions, and a short outreach draft.\\n\\nCompany: {{$json.company}}\\nOfficial report: {{$json.reportUrl}}\\nSales context: {{$json.salesContext}}\\nReport truncated for analysis: {{$json.truncated}}\\n\\nReport text:\\n{{$json.reportText}}"
+            }
+          ]
+        }
+      },
+      "id": "ai_analyze",
+      "name": "AI: generate sales opportunity report",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [
+        1540,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "title": "={{'Opportunity Brief - ' + $('Normalize analysis request').item.json.company}}",
+        "text": "={{$json.message?.content || $json.text || $json.output}}"
+      },
+      "id": "doc",
+      "name": "Create opportunity report document",
+      "type": "n8n-nodes-base.googleDocs",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "REPLACE_WITH_RESEARCH_LOG_SHEET_ID",
+        "sheetName": "Research",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Requested": "={{$('Normalize analysis request').item.json.requestedAt}}",
+            "Company": "={{$('Normalize analysis request').item.json.company}}",
+            "Report URL": "={{$('Normalize analysis request').item.json.reportUrl}}",
+            "Sales Context": "={{$('Normalize analysis request').item.json.salesContext}}",
+            "Status": "Completed"
+          }
+        }
+      },
+      "id": "crm",
+      "name": "Append research log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        1800,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "post",
+        "channel": "#sales-intelligence",
+        "text": "={{'Opportunity brief completed for *' + $('Normalize analysis request').item.json.company + '*\\nSource: ' + $('Normalize analysis request').item.json.reportUrl}}"
+      },
+      "id": "notify",
+      "name": "Notify sales channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        2060,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const text = $json.text || $json.data || '';\nconst maxChars = 90000;\nreturn [{ json: { ...$('Validate official PDF URL').item.json, reportText: text.slice(0, maxChars), originalCharacters: text.length, truncated: text.length > maxChars } }];"
+      },
+      "id": "trim_report",
+      "name": "Prepare report text for analysis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Annual-report opportunity analyzer\n\nUses a user-supplied official PDF URL so the workflow does not depend on brittle scraping or a fake search API. It validates input, limits token usage, documents the analysis, and logs the request.\n\n**Configure:** OpenAI, Google Docs, Google Sheets, and Slack.",
+        "height": 300,
+        "width": 540,
+        "color": 2
+      },
+      "id": "note_report",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -430
+      ]
+    }
+  ],
+  "connections": {
+    "Form Trigger: company name": {
+      "main": [
+        [
+          {
+            "node": "Normalize analysis request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize analysis request": {
+      "main": [
+        [
+          {
+            "node": "Validate official PDF URL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate official PDF URL": {
+      "main": [
+        [
+          {
+            "node": "Download annual report PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download annual report PDF": {
+      "main": [
+        [
+          {
+            "node": "Extract PDF text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract PDF text": {
+      "main": [
+        [
+          {
+            "node": "Prepare report text for analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare report text for analysis": {
+      "main": [
+        [
+          {
+            "node": "AI: generate sales opportunity report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: generate sales opportunity report": {
+      "main": [
+        [
+          {
+            "node": "Create opportunity report document",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Append research log",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify sales channel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Validates an official annual-report PDF, controls prompt size, produces a grounded opportunity brief, and logs the analysis."
+  }
+}

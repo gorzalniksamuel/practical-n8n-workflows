@@ -1,0 +1,133 @@
+{
+  "name": "Workflow Failure Alert and Audit Logger",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "error_trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const execution = $json.execution || {};\nconst workflow = $json.workflow || {};\nreturn [{\n  json: {\n    occurred_at: new Date().toISOString(),\n    workflow_name: workflow.name || 'Unknown workflow',\n    workflow_id: workflow.id || '',\n    execution_id: execution.id || '',\n    execution_url: execution.url || '',\n    last_node: execution.lastNodeExecuted || '',\n    error_message: execution.error?.message || $json.error?.message || 'Unknown error',\n    error_stack: execution.error?.stack || '',\n  },\n}];"
+      },
+      "id": "normalize_error",
+      "name": "Normalize execution error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "REPLACE_WITH_WORKFLOW_ERROR_LOG_SHEET_ID",
+        "sheetName": "Failures",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{$json.occurred_at}}",
+            "Workflow": "={{$json.workflow_name}}",
+            "Execution ID": "={{$json.execution_id}}",
+            "Last Node": "={{$json.last_node}}",
+            "Error": "={{$json.error_message}}",
+            "URL": "={{$json.execution_url}}"
+          }
+        }
+      },
+      "id": "error_log",
+      "name": "Append failure audit row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        520,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "post",
+        "channel": "#automation-alerts",
+        "text": "={{':warning: *Workflow failed: ' + $json.workflow_name + '*\\nNode: ' + ($json.last_node || 'unknown') + '\\nError: ' + $json.error_message + '\\n' + $json.execution_url}}"
+      },
+      "id": "error_slack",
+      "name": "Notify automation alerts channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        520,
+        100
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "content": "## Shared workflow failure handler\n\nSelect this workflow under **Settings > Error Workflow** for the other automations. It creates a searchable failure log and sends a concise Slack alert with the failed node and execution link.\n\n**Configure:** Google Sheets and Slack.",
+        "height": 270,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note_failure",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -380
+      ]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize execution error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize execution error": {
+      "main": [
+        [
+          {
+            "node": "Append failure audit row",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify automation alerts channel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Provides a shared error workflow that records failed executions and sends actionable alerts."
+  }
+}

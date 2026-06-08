@@ -1,0 +1,9 @@
+{
+  "name": "practical-n8n-workflows",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Validation utilities for a collection of practical n8n workflow automations.",
+  "scripts": {
+    "validate": "node scripts/validate-workflows.mjs"
+  }
+}

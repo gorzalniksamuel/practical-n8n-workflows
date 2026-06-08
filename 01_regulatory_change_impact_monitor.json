@@ -1,0 +1,496 @@
+{
+  "name": "Regulatory Change Impact Monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 7
+            }
+          ]
+        }
+      },
+      "id": "schedule_1",
+      "name": "Schedule: Check official policy sources",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "eurlexRss",
+              "value": "https://eur-lex.europa.eu/rss/latest.xml"
+            },
+            {
+              "name": "commissionNews",
+              "value": "https://ec.europa.eu/commission/presscorner/api/rss"
+            },
+            {
+              "name": "edpbNews",
+              "value": "https://www.edpb.europa.eu/news/news_en.rss"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set_sources",
+      "name": "Set monitored source URLs",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{$json.eurlexRss}}"
+      },
+      "id": "rss_eurlex",
+      "name": "Read EUR-Lex RSS",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        500,
+        -120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "url": "={{$json.commissionNews}}"
+      },
+      "id": "rss_commission",
+      "name": "Read Commission RSS",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        500,
+        40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "url": "={{$json.edpbNews}}"
+      },
+      "id": "rss_edpb",
+      "name": "Read EDPB RSS",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        500,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "merge_updates",
+      "name": "Merge source updates",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        760,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst now = Date.now();\nconst retentionMs = 14 * 24 * 60 * 60 * 1000;\nstaticData.seen = staticData.seen || {};\n\nfor (const [key, timestamp] of Object.entries(staticData.seen)) {\n  if (now - timestamp > retentionMs) delete staticData.seen[key];\n}\n\nconst output = [];\nfor (const item of items) {\n  const published = new Date(item.json.isoDate || item.json.pubDate || item.json.date || now).getTime();\n  const key = item.json.link || item.json.guid || item.json.title;\n  if (!key || staticData.seen[key] || now - published > 3 * 24 * 60 * 60 * 1000) continue;\n  staticData.seen[key] = now;\n  output.push({\n    json: {\n      ...item.json,\n      source_name: new URL(item.json.link || 'https://unknown.invalid').hostname,\n      detected_at: new Date(now).toISOString(),\n    },\n  });\n}\nreturn output;"
+      },
+      "id": "dedupe",
+      "name": "Filter recent and unseen updates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "companyProfile",
+              "value": "Operating countries: Germany, France, Netherlands. Departments: Legal, Compliance, IT Security, Vendor Management, Operations, Data Governance, Sales. Data types: customer records, contracts, vendor documents, HR data. Key processes: outsourced technology services, customer onboarding, document processing, reporting, third-party risk management."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "company_profile",
+      "name": "Attach company operating profile",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        1200,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "You are an enterprise compliance analyst. Assess the policy update below against the company profile.\n\nPolicy title: {{$json.title}}\nPolicy link: {{$json.link}}\nPolicy summary/content: {{$json.content || $json.contentSnippet || $json.description}}\n\nCompany profile:\n{{$json.companyProfile}}\n\nReturn strict JSON with:\n{\n  \"policy_title\": \"\",\n  \"source_link\": \"\",\n  \"summary\": \"\",\n  \"relevance\": \"Low|Medium|High\",\n  \"affected_departments\": [],\n  \"reasoning\": [],\n  \"recommended_actions\": [],\n  \"owner_suggestion\": \"\",\n  \"follow_up_ticket_title\": \"\"\n}"
+            }
+          ]
+        }
+      },
+      "id": "ai_assess",
+      "name": "AI: assess relevance and affected departments",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [
+        1460,
+        40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map((item) => {\n  const source = $('Attach company operating profile').item.json;\n  const raw = item.json.message?.content || item.json.text || item.json.output || '{}';\n  try {\n    return { json: { ...source, ...JSON.parse(raw.replace(/```json|```/g, '').trim()), assessed_at: new Date().toISOString() } };\n  } catch {\n    return { json: { ...source, parse_error: true, relevance: 'Low', summary: raw, assessed_at: new Date().toISOString() } };\n  }\n});"
+      },
+      "id": "parse_json",
+      "name": "Parse AI JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1700,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.relevance}}",
+              "operation": "regex",
+              "value2": "Medium|High"
+            }
+          ]
+        }
+      },
+      "id": "if_relevant",
+      "name": "IF relevance is Medium or High",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1920,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "title": "={{'Regulatory Impact Report - ' + $json.policy_title}}",
+        "text": "Policy: {{$json.policy_title}}\nSource: {{$json.source_link}}\n\nSummary:\n{{$json.summary}}\n\nRelevance: {{$json.relevance}}\n\nAffected departments:\n{{JSON.stringify($json.affected_departments, null, 2)}}\n\nReasoning:\n{{JSON.stringify($json.reasoning, null, 2)}}\n\nRecommended actions:\n{{JSON.stringify($json.recommended_actions, null, 2)}}\n\nSuggested owner:\n{{$json.owner_suggestion}}"
+      },
+      "id": "create_report",
+      "name": "Create impact report document",
+      "type": "n8n-nodes-base.googleDocs",
+      "typeVersion": 2,
+      "position": [
+        2180,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "project": "COMPLIANCE",
+        "issueType": "Task",
+        "summary": "={{$json.follow_up_ticket_title || ('Review policy update: ' + $json.policy_title)}}",
+        "additionalFields": {
+          "description": "={{'Relevance: ' + $json.relevance + '\\nAffected departments: ' + JSON.stringify($json.affected_departments) + '\\nSource: ' + $json.source_link}}"
+        }
+      },
+      "id": "create_jira",
+      "name": "Create follow-up Jira task",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        2180,
+        140
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "post",
+        "channel": "#compliance-alerts",
+        "text": "={{'*' + $json.relevance + ' relevance policy update*\\n' + $json.policy_title + '\\nAffected: ' + ($json.affected_departments || []).join(', ') + '\\n' + $json.source_link}}"
+      },
+      "id": "notify",
+      "name": "Notify compliance channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        2440,
+        40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "merge_all_updates",
+      "name": "Merge all source updates",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        800,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "REPLACE_WITH_REGULATORY_LOG_SHEET_ID",
+        "sheetName": "Assessments",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Detected At": "={{$json.detected_at}}",
+            "Title": "={{$json.policy_title || $json.title}}",
+            "Source": "={{$json.source_link || $json.link}}",
+            "Relevance": "={{$json.relevance}}",
+            "Departments": "={{($json.affected_departments || []).join(\", \")}}",
+            "Assessed At": "={{$json.assessed_at}}"
+          }
+        }
+      },
+      "id": "audit_sheet",
+      "name": "Log assessment to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        1940,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Regulatory change monitor\n\nChecks three public RSS feeds, ignores old/previously seen items, assesses company impact, and creates an audit trail.\n\n**Configure:** OpenAI, Jira, Slack, Google Docs, and the assessment log sheet.",
+        "height": 260,
+        "width": 500,
+        "color": 5
+      },
+      "id": "note_regulatory",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -420
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule: Check official policy sources": {
+      "main": [
+        [
+          {
+            "node": "Set monitored source URLs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set monitored source URLs": {
+      "main": [
+        [
+          {
+            "node": "Read EUR-Lex RSS",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Read Commission RSS",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Read EDPB RSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read EUR-Lex RSS": {
+      "main": [
+        [
+          {
+            "node": "Merge source updates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Commission RSS": {
+      "main": [
+        [
+          {
+            "node": "Merge source updates",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge source updates": {
+      "main": [
+        [
+          {
+            "node": "Merge all source updates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read EDPB RSS": {
+      "main": [
+        [
+          {
+            "node": "Merge all source updates",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge all source updates": {
+      "main": [
+        [
+          {
+            "node": "Filter recent and unseen updates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter recent and unseen updates": {
+      "main": [
+        [
+          {
+            "node": "Attach company operating profile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach company operating profile": {
+      "main": [
+        [
+          {
+            "node": "AI: assess relevance and affected departments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: assess relevance and affected departments": {
+      "main": [
+        [
+          {
+            "node": "Parse AI JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse AI JSON": {
+      "main": [
+        [
+          {
+            "node": "IF relevance is Medium or High",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log assessment to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF relevance is Medium or High": {
+      "main": [
+        [
+          {
+            "node": "Create impact report document",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Create follow-up Jira task",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify compliance channel",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "Samuel Gorzalnik",
+    "version": "2.0",
+    "portfolioDescription": "Monitors public regulatory feeds, suppresses repeat items, assesses relevance, and creates an auditable follow-up trail."
+  }
+}
