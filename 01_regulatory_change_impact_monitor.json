@@ -150,7 +150,7 @@
       "parameters": {
         "resource": "chat",
         "operation": "message",
-        "model": "gpt-4o-mini",
+        "model": "gpt-5.4",
         "messages": {
           "values": [
             {
